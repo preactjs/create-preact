@@ -39,7 +39,9 @@ $ npm init preact my-app -- --yes
 | `--skip-hints`                  | Skip the "Getting Started" instructions      |
 | `-h`, `--help`                  | Show the help message                        |
 
-> **Note:** npm requires an extra `--` before the flags, as shown above. Yarn, pnpm, and Bun do not.
+> **Note:** npm requires an extra `--` before the flags, as shown above. Yarn, pnpm, and Bun do not, though Bun doesn't pass `-y` through, so use `--yes` instead.
+
+If conflicting flags are given (e.g., `--js --ts`), the last one wins. Unknown options are rejected, and an existing directory is only used if it's empty.
 
 ## License
 

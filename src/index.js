@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { promises as fs, existsSync } from 'node:fs';
+import { promises as fs, existsSync, readdirSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as prompts from '@clack/prompts';
@@ -22,8 +22,9 @@ Options:
   --skip-hints             Skip the "Getting Started" instructions
   -h, --help               Show this help message
 
-Prompts are skipped for any option provided as a flag. When not run in an
-interactive terminal, the defaults are used and a project directory is required.
+Prompts are skipped for any option provided as a flag; if conflicting flags are
+given, the last one wins. When not run in an interactive terminal, the defaults
+are used and a project directory is required.
 
 Examples:
   npm init preact my-app -- --ts --router --prerender
@@ -38,28 +39,36 @@ Examples:
 		return;
 	}
 
+	/** @type {ReturnType<typeof parseArgs>} */
+	let parsed;
+	try {
+		parsed = parseArgs(args);
+	} catch (e) {
+		exitWithError(
+			`${/** @type {Error} */ (e).message}\n\nRun with --help to see the available options.`,
+		);
+	}
+
 	// Silences the 'Getting Started' info, mainly
 	// for use in other initializers that may wrap this
 	// one but provide their own scripts/instructions.
-	const skipHint = args.includes('--skip-hints');
-	const argDir = args.find((arg) => !arg.startsWith('-'));
-	const useDefaults = args.includes('--yes') || args.includes('-y') || !process.stdin.isTTY;
+	const skipHint = parsed.skipHints;
+	const argDir = parsed.dir;
+	const useDefaults = parsed.yes || !process.stdin.isTTY;
 	const packageManager = getPkgManager();
 
-	/**
-	 * @param {string} name
-	 * @returns {boolean | undefined}
-	 */
-	const getFlag = (name) =>
-		args.includes(`--${name}`) ? true : args.includes(`--no-${name}`) ? false : undefined;
-
-	const argLanguage = args.includes('--ts') ? 'ts' : args.includes('--js') ? 'js' : undefined;
-
 	if (!argDir && !process.stdin.isTTY) {
-		console.error(
-			'A project directory is required when not running in an interactive terminal, e.g. `npm init preact my-app -- --yes`',
+		exitWithError(
+			`A project directory is required when not running in an interactive terminal, e.g. \`${getCreateCommand(
+				packageManager,
+			)} my-app --yes\``,
 		);
-		process.exit(1);
+	}
+
+	if (argDir && !isEmptyOrMissing(argDir)) {
+		exitWithError(
+			`Refusing to overwrite "${argDir}" as it already exists and isn't an empty directory. Please provide a non-clashing name.`,
+		);
 	}
 
 	/**
@@ -100,7 +109,7 @@ Examples:
 							},
 					  }),
 			language: () =>
-				resolveOption(argLanguage, 'js', () =>
+				resolveOption(parsed.language, 'js', () =>
 					prompts.select({
 						message: 'Project language:',
 						initialValue: 'js',
@@ -111,21 +120,21 @@ Examples:
 					}),
 				),
 			useRouter: () =>
-				resolveOption(getFlag('router'), false, () =>
+				resolveOption(parsed.router, false, () =>
 					prompts.confirm({
 						message: 'Use router?',
 						initialValue: false,
 					}),
 				),
 			usePrerender: () =>
-				resolveOption(getFlag('prerender'), false, () =>
+				resolveOption(parsed.prerender, false, () =>
 					prompts.confirm({
 						message: 'Prerender app (SSG)?',
 						initialValue: false,
 					}),
 				),
 			useESLint: () =>
-				resolveOption(getFlag('eslint'), false, () =>
+				resolveOption(parsed.eslint, false, () =>
 					prompts.confirm({
 						message: 'Use ESLint?',
 						initialValue: false,
@@ -148,17 +157,19 @@ Examples:
 		'Setting up your project directory...',
 		() => scaffold(targetDir, opts),
 		'Set up project directory',
+		'Failed to set up project directory',
 	);
 
 	await useSpinner(
 		'Installing project dependencies...',
 		() => installDeps(targetDir, opts),
 		'Installed project dependencies',
+		'Failed to install project dependencies',
 	);
 
 	if (!skipHint) {
 		const gettingStarted = `
-			${kl.dim('$')} ${kl.lightBlue(`cd ${dir}`)}
+			${resolve(dir) != process.cwd() ? `${kl.dim('$')} ${kl.lightBlue(`cd ${dir}`)}` : ''}
 			${kl.dim('$')} ${kl.lightBlue(`${packageManager == 'npm' ? 'npm run' : packageManager} dev`)}
 		`;
 		prompts.note(gettingStarted.trim().replace(/^\t\t\t/gm, ''), 'Getting Started');
@@ -171,11 +182,111 @@ Examples:
  * @param {string} startMessage
  * @param {() => Promise<void>} fn
  * @param {string} finishMessage
+ * @param {string} errorMessage
  */
-async function useSpinner(startMessage, fn, finishMessage) {
-	s.start(startMessage);
-	await fn();
-	s.stop(kl.green(finishMessage));
+async function useSpinner(startMessage, fn, finishMessage, errorMessage) {
+	// Animated spinners just flood logs when the output isn't a terminal
+	const animate = process.stdout.isTTY && !prompts.isCI();
+
+	if (animate) s.start(startMessage);
+	else prompts.log.step(startMessage);
+
+	try {
+		await fn();
+	} catch (e) {
+		if (animate) s.error(kl.red(errorMessage));
+		else prompts.log.error(kl.red(errorMessage));
+		exitWithError(String(/** @type {Error} */ (e).message || e));
+	}
+
+	if (animate) s.stop(kl.green(finishMessage));
+	else prompts.log.success(kl.green(finishMessage));
+}
+
+/**
+ * @typedef {Object} ParsedArgs
+ * @property {string} [dir]
+ * @property {'js' | 'ts'} [language]
+ * @property {boolean} [router]
+ * @property {boolean} [prerender]
+ * @property {boolean} [eslint]
+ * @property {boolean} yes
+ * @property {boolean} skipHints
+ */
+
+/**
+ * Parses CLI args, throwing on unknown options or extra arguments. If conflicting
+ * flags are provided, the last one wins.
+ *
+ * @param {string[]} args
+ * @returns {ParsedArgs}
+ */
+function parseArgs(args) {
+	/** @type {ParsedArgs} */
+	const parsed = { yes: false, skipHints: false };
+
+	for (const arg of args) {
+		switch (arg) {
+			// Some package managers forward the `--` separator as-is
+			case '--':
+				break;
+			case '--js':
+			case '--ts':
+				parsed.language = arg == '--ts' ? 'ts' : 'js';
+				break;
+			case '--router':
+			case '--no-router':
+				parsed.router = arg == '--router';
+				break;
+			case '--prerender':
+			case '--no-prerender':
+				parsed.prerender = arg == '--prerender';
+				break;
+			case '--eslint':
+			case '--no-eslint':
+				parsed.eslint = arg == '--eslint';
+				break;
+			case '-y':
+			case '--yes':
+				parsed.yes = true;
+				break;
+			case '--skip-hints':
+				parsed.skipHints = true;
+				break;
+			default:
+				if (arg.startsWith('-')) throw new Error(`Unknown option: ${arg}`);
+				if (parsed.dir) throw new Error(`Unexpected argument: ${arg}`);
+				parsed.dir = arg;
+		}
+	}
+
+	return parsed;
+}
+
+/**
+ * @param {string} dir
+ * @returns {boolean}
+ */
+function isEmptyOrMissing(dir) {
+	if (!existsSync(dir)) return true;
+	return statSync(dir).isDirectory() && readdirSync(dir).length == 0;
+}
+
+/**
+ * @param {string} message
+ * @returns {never}
+ */
+function exitWithError(message) {
+	console.error(kl.red(message));
+	process.exit(1);
+}
+
+/**
+ * @param {'yarn' | 'pnpm' | 'npm' | 'bun'} packageManager
+ * @returns {string}
+ */
+function getCreateCommand(packageManager) {
+	return packageManager == 'npm' ? 'npm init preact --' : `${packageManager} create preact`;
 }
 
 /**
@@ -313,6 +424,7 @@ function installPackages(pkgs, opts) {
 			...pkgs,
 		].filter(Boolean),
 		{
+			throwOnError: true,
 			nodeOptions: {
 				stdio: 'ignore',
 				cwd: opts.to,
